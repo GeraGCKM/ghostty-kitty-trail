@@ -1,0 +1,198 @@
+diff --git a/src/apprt/gtk/Surface.zig b/src/apprt/gtk/Surface.zig
+index af9ed72..ec4b896 100644
+--- a/src/apprt/gtk/Surface.zig
++++ b/src/apprt/gtk/Surface.zig
+@@ -8,6 +8,7 @@ const ApprtApp = @import("App.zig");
+ const Application = @import("class/application.zig").Application;
+ const Surface = @import("class/surface.zig").Surface;
+ const renderer = @import("../../renderer.zig");
++const CursorTrail = @import("../../renderer/CursorTrail.zig");
+ 
+ /// The GObject Surface
+ surface: *Surface,
+@@ -54,6 +55,10 @@ pub fn getSize(self: *const Self) !apprt.SurfaceSize {
+     return self.surface.getSize();
+ }
+ 
++pub fn cursorTrail(self: *Self, sample: *const CursorTrail.Sample) void {
++    self.surface.cursorTrail(sample);
++}
++
+ pub fn getCursorPos(self: *const Self) !apprt.CursorPos {
+     return self.surface.getCursorPos();
+ }
+diff --git a/src/apprt/gtk/class/surface.zig b/src/apprt/gtk/class/surface.zig
+index 92cd597..eeaac37 100644
+--- a/src/apprt/gtk/class/surface.zig
++++ b/src/apprt/gtk/class/surface.zig
+@@ -34,6 +34,7 @@ const ChildExited = @import("surface_child_exited.zig").SurfaceChildExited;
+ const ClipboardConfirmationDialog = @import("clipboard_confirmation_dialog.zig").ClipboardConfirmationDialog;
+ const TitleDialog = @import("title_dialog.zig").TitleDialog;
+ const Window = @import("window.zig").Window;
++const CursorTrail = @import("../../../renderer/CursorTrail.zig");
+ const InspectorWindow = @import("inspector_window.zig").InspectorWindow;
+ const SplitTree = @import("split_tree.zig").SplitTree;
+ const SurfaceScrolledWindow = @import("surface_scrolled_window.zig").SurfaceScrolledWindow;
+@@ -2144,6 +2145,13 @@ pub const Surface = extern struct {
+     }
+ 
+     /// Returns the focus state of this surface.
++    pub fn cursorTrail(self: *Self, sample: *const CursorTrail.Sample) void {
++        const priv = self.private();
++        const core_surface = priv.core_surface orelse return;
++        const window = ext.getAncestor(Window, self.as(gtk.Widget)) orelse return;
++        window.cursorTrail(self, priv.render_surface.as(gtk.Widget), core_surface.id, sample.*);
++    }
++
+     pub fn getFocused(self: *Self) bool {
+         return self.private().focused;
+     }
+@@ -2891,6 +2899,7 @@ pub const Surface = extern struct {
+             ctx.focusIn();
+         } else {
+             ctx.focusOut();
++            self.pauseCursorTrail();
+         }
+ 
+         _ = glib.idleAddOnce(idleFocus, self.ref());
+@@ -3471,7 +3480,14 @@ pub const Surface = extern struct {
+         self.updateOcclusion();
+     }
+ 
++    fn pauseCursorTrail(self: *Self) void {
++        const core_surface = self.core() orelse return;
++        const window = ext.getAncestor(Window, self.as(gtk.Widget)) orelse return;
++        window.cursorTrailPaused(core_surface.id);
++    }
++
+     fn updateMapped(self: *Self, mapped: bool) void {
++        if (!mapped) self.pauseCursorTrail();
+         const priv = self.private();
+         priv.mapped = mapped;
+         self.as(gobject.Object).notifyByPspec(properties.mapped.impl.param_spec);
+@@ -3530,6 +3546,9 @@ pub const Surface = extern struct {
+             };
+ 
+             if (changed) {
++                if (ext.getAncestor(Window, self.as(gtk.Widget))) |window| {
++                    window.cursorTrailResized(surface.id);
++                }
+                 surface.sizeCallback(new_size) catch |err| {
+                     log.warn("error in size callback err={}", .{err});
+                 };
+diff --git a/src/apprt/gtk/class/window.zig b/src/apprt/gtk/class/window.zig
+index fe27453..88af0e2 100644
+--- a/src/apprt/gtk/class/window.zig
++++ b/src/apprt/gtk/class/window.zig
+@@ -7,6 +7,9 @@ const gio = @import("gio");
+ const glib = @import("glib");
+ const gobject = @import("gobject");
+ const gtk = @import("gtk");
++const graphene = @import("graphene");
++const CursorTrail = @import("../../../renderer/CursorTrail.zig");
++const CursorTrailGtk = @import("../CursorTrailGtk.zig");
+ 
+ const i18n = @import("../../../os/main.zig").i18n;
+ const apprt = @import("../../../apprt.zig");
+@@ -244,6 +247,8 @@ pub const Window = extern struct {
+     };
+ 
+     const Private = struct {
++        cursor_trail: CursorTrailGtk = .{},
++
+         /// Whether this window is a quick terminal. If it is then it
+         /// behaves slightly differently under certain scenarios.
+         quick_terminal: bool = false,
+@@ -1025,6 +1030,46 @@ pub const Window = extern struct {
+         self.syncAppearance();
+     }
+ 
++    pub fn cursorTrail(
++        self: *Self,
++        surface: *Surface,
++        widget: *gtk.Widget,
++        id: u64,
++        sample: CursorTrail.Sample,
++    ) void {
++        const owner = self.as(gtk.Widget);
++        const tab = self.getSelectedTab() orelse return;
++        if (tab.getActiveSurface() != surface or !surface.getFocused() or
++            self.as(gtk.Window).isActive() == 0 or owner.getMapped() == 0 or
++            widget.getMapped() == 0 or self.as(gtk.Window).isSuspended() != 0) return;
++        self.private().cursor_trail.observe(owner, tab.as(gtk.Widget), widget, id, sample);
++    }
++
++    pub fn cursorTrailResized(self: *Self, id: u64) void {
++        const trail = &self.private().cursor_trail;
++        if (trail.surface_id == id) trail.reset(self.as(gtk.Widget));
++    }
++
++    pub fn cursorTrailPaused(self: *Self, id: u64) void {
++        const trail = &self.private().cursor_trail;
++        if (trail.surface_id == id) trail.pause(self.as(gtk.Widget));
++    }
++
++    fn snapshot(self: *Self, snap: *gtk.Snapshot) callconv(.c) void {
++        gtk.Widget.virtual_methods.snapshot.call(Class.parent, self.as(Parent), snap);
++        const trail = &self.private().cursor_trail;
++        if (!trail.animation.active) return;
++        const tab = self.getSelectedTab() orelse return;
++        var clip: graphene.Rect = undefined;
++        if (tab.as(gtk.Widget).computeBounds(self.as(gtk.Widget), &clip) == 0) return;
++        trail.snapshot(snap, clip);
++    }
++
++    fn unmap(self: *Self) callconv(.c) void {
++        self.private().cursor_trail.reset(self.as(gtk.Widget));
++        gtk.Widget.virtual_methods.unmap.call(Class.parent, self.as(Parent));
++    }
++
+     /// Get the currently selected tab as a Tab object.
+     fn getSelectedTab(self: *Self) ?*Tab {
+         const priv = self.private();
+@@ -1194,6 +1239,9 @@ pub const Window = extern struct {
+         self: *Self,
+     ) callconv(.c) void {
+         const priv = self.private();
++        if (self.as(gtk.Window).isActive() == 0) {
++            priv.cursor_trail.reset(self.as(gtk.Widget));
++        }
+ 
+         // Use a timeout callback to wait for focus state to settle,
+         // because depending on the windowing backend the window might
+@@ -1425,6 +1473,7 @@ pub const Window = extern struct {
+ 
+     fn dispose(self: *Self) callconv(.c) void {
+         const priv = self.private();
++        priv.cursor_trail.reset(self.as(gtk.Widget));
+ 
+         if (priv.handle_active_state_source) |v| {
+             if (glib.Source.remove(v) == 0) {
+@@ -1532,6 +1581,9 @@ pub const Window = extern struct {
+         _: *gobject.ParamSpec,
+         self: *Self,
+     ) callconv(.c) void {
++        if (self.as(gtk.Window).isSuspended() != 0) {
++            self.private().cursor_trail.reset(self.as(gtk.Widget));
++        }
+         const tab = self.getSelectedTab() orelse return;
+         const tree = tab.getSurfaceTree() orelse return;
+ 
+@@ -1704,6 +1756,8 @@ pub const Window = extern struct {
+     ) callconv(.c) void {
+         const priv = self.private();
+ 
++        priv.cursor_trail.pause(self.as(gtk.Widget));
++
+         // Always reset our binding source in case we have no pages.
+         priv.tab_bindings.setSource(null);
+ 
+@@ -2370,6 +2424,8 @@ pub const Window = extern struct {
+             class.bindTemplateCallback("computed_subtitle", &closureSubtitle);
+ 
+             // Virtual methods
++            gtk.Widget.virtual_methods.snapshot.implement(class, &snapshot);
++            gtk.Widget.virtual_methods.unmap.implement(class, &unmap);
+             gobject.Object.virtual_methods.dispose.implement(class, &dispose);
+             gobject.Object.virtual_methods.finalize.implement(class, &finalize);
+         }

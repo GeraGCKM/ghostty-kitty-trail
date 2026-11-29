@@ -1,4 +1,4 @@
-//! The four-corner cursor trail. Geometry is in grid-relative framebuffer pixels.
+//! The four-corner cursor trail. Geometry is in a common top-left coordinate space.
 //! Algorithm reference: kitty/kitty/cursor_trail.c (Kovid Goyal and contributors).
 const std = @import("std");
 
@@ -97,6 +97,20 @@ pub fn advance(
     cell_size: Point,
     screen_size: Point,
 ) void {
+    self.advanceAtScale(now, cursor_visible, hold_ms, threshold, decay, cell_size, screen_size, 1);
+}
+
+pub fn advanceAtScale(
+    self: *Self,
+    now: std.Io.Timestamp,
+    cursor_visible: bool,
+    hold_ms: u32,
+    threshold: [2]u32,
+    decay: [2]f32,
+    cell_size: Point,
+    screen_size: Point,
+    framebuffer_scale: f32,
+) void {
     if (self.target == null) return;
     if (self.dirty and self.candidate_since.durationTo(now).nanoseconds >=
         @as(i96, hold_ms) * std.time.ns_per_ms)
@@ -109,7 +123,8 @@ pub fn advance(
 
         const movement = @round(@abs((rect.corners()[1] - self.corners[1]) / cell_size));
         const limit: Point = .{ @floatFromInt(threshold[0]), @floatFromInt(threshold[1]) };
-        if (!self.active and !surface_changed and @reduce(.And, movement <= limit)) {
+        const threshold_enabled = threshold[0] != 0 or threshold[1] != 0;
+        if (!self.active and !surface_changed and threshold_enabled and @reduce(.And, movement <= limit)) {
             self.corners = rect.corners();
         } else if (!self.active) {
             self.last_frame = self.candidate_since;
@@ -143,7 +158,8 @@ pub fn advance(
     for (goal, self.corners, &alignment) |destination, current, *value| {
         const delta = (destination - current) / screen_size;
         const distance = length(delta);
-        value.* = if (distance < 0.000001)
+        // Kitty tests each component in NDC, whose full span is two.
+        value.* = if (@reduce(.And, @abs(delta) < @as(Point, @splat(0.0000005))))
             0
         else
             @reduce(.Add, delta * ((destination - center) / screen_size)) / (radius * distance);
@@ -159,7 +175,10 @@ pub fn advance(
             decay[1] + (decay[0] - decay[1]) * (projection - low) / (high - low);
         const step = 1 - @exp2(-10 * dt / duration);
         current.* += (destination - current.*) * @as(Point, @splat(step));
-        moving = moving or @reduce(.Or, @abs(destination - current.*) >= @as(Point, @splat(0.5)));
+        moving = moving or @reduce(
+            .Or,
+            @abs(destination - current.*) >= @as(Point, @splat(0.5 / framebuffer_scale)),
+        );
     }
 
     self.active = moving;
@@ -233,4 +252,59 @@ test "cursor trail bypasses the distance threshold when a split gains focus" {
     trail.advance(frame, true, 1, .{ 2, 2 }, .{ 0.1, 0.4 }, .{ 10, 20 }, .{ 1920, 1080 });
     try std.testing.expect(trail.active);
     try std.testing.expectEqual(@as(u64, 2), trail.target_surface);
+}
+
+test "cursor trail uses device pixels for its final frame at fractional scale" {
+    var trail: Self = .{};
+    const start: std.Io.Timestamp = .zero;
+    const rect: Rect = .{ .min = .{ 0, 0 }, .max = .{ 10, 20 } };
+    const moved: Rect = .{ .min = .{ 0.4, 0 }, .max = .{ 10.4, 20 } };
+    trail.observe(rect, start);
+    trail.observe(moved, start);
+    trail.advanceAtScale(start, true, 0, .{ 0, 0 }, .{ 0.1, 0.4 }, .{ 10, 20 }, .{ 800, 600 }, 1.5);
+    try std.testing.expect(trail.active);
+    const next: std.Io.Timestamp = .{ .nanoseconds = std.time.ns_per_s };
+    trail.advanceAtScale(next, true, 0, .{ 0, 0 }, .{ 0.1, 0.4 }, .{ 10, 20 }, .{ 800, 600 }, 1.5);
+    try std.testing.expect(!trail.active);
+    try std.testing.expectEqual(moved.corners(), trail.corners);
+}
+
+test "each cursor move replaces the pending dwell deadline" {
+    var trail: Self = .{};
+    const middle: std.Io.Timestamp = .{ .nanoseconds = 5 * std.time.ns_per_ms };
+    const frame: std.Io.Timestamp = .{ .nanoseconds = 12 * std.time.ns_per_ms };
+    const rect: Rect = .{ .min = .{ 0, 0 }, .max = .{ 10, 20 } };
+    const first: Rect = .{ .min = .{ 100, 0 }, .max = .{ 110, 20 } };
+    const second: Rect = .{ .min = .{ 200, 0 }, .max = .{ 210, 20 } };
+    trail.observe(rect, .zero);
+    trail.observe(first, .zero);
+    trail.observe(second, middle);
+    trail.advance(frame, true, 10, .{ 2, 2 }, .{ 0.1, 0.4 }, .{ 10, 20 }, .{ 800, 600 });
+    try std.testing.expectEqual(rect, trail.target.?);
+    try std.testing.expect(trail.dirty and !trail.active);
+    const done: std.Io.Timestamp = .{ .nanoseconds = 15 * std.time.ns_per_ms };
+    trail.advance(done, true, 10, .{ 2, 2 }, .{ 0.1, 0.4 }, .{ 10, 20 }, .{ 800, 600 });
+    try std.testing.expectEqual(second, trail.target.?);
+    try std.testing.expect(trail.active and !trail.dirty);
+}
+
+test "cursor trail matches Kitty diagonal corner placement in a non-square viewport" {
+    var trail: Self = .{};
+    const frame: std.Io.Timestamp = .{ .nanoseconds = 20 * std.time.ns_per_ms };
+    trail.observe(.{ .min = .{ 0, 0 }, .max = .{ 10, 20 } }, .zero);
+    trail.observe(.{ .min = .{ 80, 60 }, .max = .{ 90, 80 } }, .zero);
+    trail.advance(frame, true, 1, .{ 2, 2 }, .{ 0.1, 0.4 }, .{ 10, 20 }, .{ 800, 600 });
+
+    // Captured from the pinned Kitty C implementation for the same grid,
+    // dwell, cursor positions and 20 ms interval, converted from NDC.
+    const expected = [_]Point{
+        .{ 23.431469, 17.573601 },
+        .{ 38.254643, 21.190989 },
+        .{ 42.678688, 52.009018 },
+        .{ 69.999985, 64.999992 },
+    };
+    for (expected, trail.corners) |want, actual| {
+        try std.testing.expectApproxEqAbs(want[0], actual[0], 0.001);
+        try std.testing.expectApproxEqAbs(want[1], actual[1], 0.001);
+    }
 }

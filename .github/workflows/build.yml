@@ -2,21 +2,28 @@ name: Build Ghostty with cursor trail
 
 on:
   push:
-    branches: [main]
+    branches: ['**']
     paths:
       - .github/workflows/build.yml
-      - integration.patch
+      - integration*.patch
+      - COPYING
+      - fetch-upstream.sh
       - install-module.sh
       - modules/**
   schedule:
     - cron: '23 16 * * *'
   workflow_dispatch:
+    inputs:
+      tag:
+        description: Stable Ghostty tag (empty selects the latest)
+        type: string
+        required: false
 
 permissions:
   contents: read
 
 concurrency:
-  group: ghostty-kitty-trail
+  group: ghostty-kitty-trail-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
@@ -30,16 +37,22 @@ jobs:
         id: tag
         env:
           GH_TOKEN: ${{ github.token }}
+          REQUESTED_TAG: ${{ inputs.tag }}
         shell: bash
         run: |
           set -euo pipefail
           git ls-remote --tags --refs --sort=-v:refname https://github.com/ghostty-org/ghostty.git 'refs/tags/v[0-9]*' > "$RUNNER_TEMP/tags"
           tag="$(awk '$2 ~ /^refs\/tags\/v[0-9]+\.[0-9]+\.[0-9]+$/ && !found {sub(/^refs\/tags\//, "", $2); print $2; found=1}' "$RUNNER_TEMP/tags")"
-          test -n "$tag"
+          tag="${REQUESTED_TAG:-$tag}"
+          if [[ ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] ||
+             ! awk -v ref="refs/tags/$tag" '$2 == ref { found=1 } END { exit !found }' "$RUNNER_TEMP/tags"; then
+            echo "No stable Ghostty tag matches: $tag" >&2
+            exit 1
+          fi
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           if [[ "$GITHUB_EVENT_NAME" == schedule ]] &&
              gh release view "ghostty-${tag}-trail" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' > "$RUNNER_TEMP/assets" &&
-             grep -Fxq "Ghostty-${tag}-AppleSilicon.zip" "$RUNNER_TEMP/assets"; then
+             grep -Fxq "Ghostty-${tag}-AppleSilicon-${GITHUB_SHA::12}.sha256" "$RUNNER_TEMP/assets"; then
             echo 'build=false' >> "$GITHUB_OUTPUT"
           else
             echo 'build=true' >> "$GITHUB_OUTPUT"
@@ -61,8 +74,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          git clone --depth 1 --branch "$GHOSTTY_TAG" https://github.com/ghostty-org/ghostty.git upstream
-          bash install-module.sh upstream
+          brew install minisign
+          bash fetch-upstream.sh "$GHOSTTY_TAG" upstream
+          bash install-module.sh upstream macos
           version="$(sed -nE 's/.*\.minimum_zig_version = "([^"]+)".*/\1/p' upstream/build.zig.zon)"
           test -n "$version"
           echo "zig=$version" >> "$GITHUB_OUTPUT"
@@ -85,7 +99,7 @@ jobs:
         run: |
           set -euo pipefail
           zig test src/renderer/CursorTrail.zig
-          zig build -Doptimize=ReleaseFast -Dxcframework-target=native
+          zig build -Doptimize=ReleaseFast -Dxcframework-target=native -Dversion-string="${GHOSTTY_TAG#v}"
           app=zig-out/Ghostty.app
           executable="$app/Contents/MacOS/ghostty"
           test "$(lipo -archs "$executable")" = arm64
@@ -101,11 +115,17 @@ jobs:
           grep -Fx 'cursor_trail_color = #ff0000' "$RUNNER_TEMP/loaded"
           codesign --verify --deep "$app"
           mkdir -p "$GITHUB_WORKSPACE/dist"
-          ditto -c -k --keepParent "$app" "$GITHUB_WORKSPACE/dist/Ghostty-${GHOSTTY_TAG}-AppleSilicon.zip"
+          name="Ghostty-${GHOSTTY_TAG}-AppleSilicon-${GITHUB_SHA::12}"
+          dist="$GITHUB_WORKSPACE/dist"
+          ditto -c -k --keepParent "$app" "$dist/$name.zip"
+          install -m 0644 "$GITHUB_WORKSPACE/COPYING" COPYING
+          install -m 0644 "$GITHUB_WORKSPACE/README.md" CURSOR-TRAIL.md
+          tar --exclude=.zig-cache --exclude=zig-out -czf "$dist/$name-source.tar.gz" -C .. upstream
+          (cd "$dist" && shasum -a 256 "$name.zip" "$name-source.tar.gz" > "$name.sha256")
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: Ghostty-${{ env.GHOSTTY_TAG }}-AppleSilicon
-          path: dist/*.zip
+          path: dist/*
           if-no-files-found: error
 
   publish:
@@ -127,11 +147,15 @@ jobs:
         run: |
           set -euo pipefail
           tag="ghostty-${GHOSTTY_TAG}-trail"
-          asset="dist/Ghostty-${GHOSTTY_TAG}-AppleSilicon.zip"
-          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release upload "$tag" "$asset" --repo "$GITHUB_REPOSITORY" --clobber
-          else
-            gh release create "$tag" "$asset" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+          name="Ghostty-${GHOSTTY_TAG}-AppleSilicon-${GITHUB_SHA::12}"
+          (cd dist && sha256sum -c "$name.sha256")
+          if ! gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' > "$RUNNER_TEMP/assets"; then
+            gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
               --title "Ghostty $GHOSTTY_TAG · Kitty-style cursor trail" \
-              --notes "Apple Silicon build. Enable the native cursor trail in your Ghostty config with cursor_trail = 1."
+              --notes "Apple Silicon build. Enable the cursor trail with cursor_trail = 1. The matching source and SHA-256 checksums accompany each revision."
+            : > "$RUNNER_TEMP/assets"
+          fi
+          if ! grep -Fxq "$name.sha256" "$RUNNER_TEMP/assets"; then
+            gh release upload "$tag" "dist/$name.zip" "dist/$name-source.tar.gz" --clobber --repo "$GITHUB_REPOSITORY"
+            gh release upload "$tag" "dist/$name.sha256" --repo "$GITHUB_REPOSITORY"
           fi
