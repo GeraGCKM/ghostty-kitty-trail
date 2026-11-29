@@ -113,7 +113,8 @@ en `prepare()` antes de compilar. Conserva `package()` y la instalación a
 `$pkgdir` de Arch. Compilar en CachyOS evita depender del ABI de otra
 distribución. Los tar.gz de Ubuntu 26.04 son un prefijo reubicable y requieren
 versiones compatibles de glibc, GTK y las demás bibliotecas del sistema.
-Puedes comprobar el binario con `ldd` y
+El ELF x86_64 verificado para v1.4.0 requiere símbolos de **glibc 2.43**.
+Puedes comprobar cada binario con `ldd` y
 `readelf --version-info bin/ghostty`, y los recursos con
 `TERMINFO="$PWD/share/terminfo" infocmp xterm-ghostty`.
 
@@ -132,13 +133,22 @@ punto de integración afectado y ejecuta de nuevo las verificaciones de
 ambas plataformas con el tag en cuestión.
 
 Linux ejecuta una prueba de píxeles sobre Ghostty GTK bajo Xvfb y Openbox.
-Se exige que el salto del cursor produzca el color configurado, que éste
-desaparezca al asentarse y que nunca aparezca con la opción desactivada.
+La prueba detecta el color configurado tras saltos diagonales, horizontales
+y verticales con cursores de bloque, barra y subrayado. También exige cero
+píxeles de estela por debajo del umbral, al asentarse y con la opción
+desactivada.
 
 ```bash
 xvfb-run -a -s '-screen 0 1280x900x24' dbus-run-session -- \
   bash tests/gtk-x11.sh upstream/zig-out/bin/ghostty
 ```
+
+La prueba local en X11 también confirmó transiciones entre paneles y
+pestañas y el apagado al recargar la configuración. En Wayland, el
+compositor Weston 14.0.2 anidado mostró la estela a escala 1 y a escala 2
+con fondo transparente. El entorno local usó un socket Wayland heredado
+y un adaptador de prueba para conservar el entorno POSIX cuando libwayland
+consume `WAYLAND_SOCKET`.
 
 Para repetir la comprobación en Wayland, abre dos paneles y dos pestañas con
 la compilación instalada. Configura temporalmente un color distintivo, usa
@@ -150,14 +160,30 @@ ventana oculta, recarga con `cursor_trail = 0` y comprueba la desaparición.
 Estos casos y el rendimiento con AMD a 165 Hz requieren
 validación en el equipo de destino.
 
-Para medir rendimiento, usa el mismo prefijo de dependencias, GPU, backend,
-resolución, tasa de refresco y opciones de compilación en la versión
-oficial y la modificada. Registra CPU con `pidstat -p PID 1 20` y cuadros
-con el perfilador GTK/Sysprof. Compara reposo de la versión oficial, reposo
-con la estela desactivada, reposo con la estela habilitada y una secuencia
-de saltos durante 20 s. Repite la misma secuencia con la versión oficial
-para descontar el trabajo de la terminal. La arquitectura limita la
-composición de la estela al intervalo de movimiento. Las mediciones en hardware deben registrarse por separado.
+### Rendimiento medido
+
+Ghostty v1.4.0 oficial y modificado se compilaron con Zig 0.17.0 y
+`ReleaseFast` en Debian 13, con las mismas bibliotecas y opciones para
+ambas variantes. Los números son CPU del proceso como porcentaje de un
+núcleo, a partir de `utime + stime` en muestras de ocho segundos.
+La pantalla era Xvfb y la presentación usaba Mesa por software.
+
+| Escenario | CPU de un núcleo |
+| --- | ---: |
+| Oficial en reposo | 5.87–7.12 % |
+| Modificado, estela desactivada, en reposo | 6.12–6.74 % |
+| Modificado, estela habilitada, en reposo | 5.37–6.50 % |
+| Oficial, con saltos repetidos | 50.23–51.23 % |
+| Modificado, estela desactivada, con saltos repetidos | 50.48 % |
+| Modificado, estela habilitada, con saltos repetidos | 66.10–67.84 % |
+
+Los rangos son dos corridas. La variante desactivada con movimiento se
+midió una vez. La secuencia alternó `printf '\033[15;55H'` y
+`printf '\033[3;3H'` con `sleep 0.052` entre cada salto. El coste de la
+composición activa se distingue en el entorno por software. Para medir
+en hardware, conserva la misma resolución, frecuencia y backend entre
+las variantes y registra CPU con `pidstat -p PID 1 20` y cuadros con
+GTK/Sysprof.
 
 Las compilaciones publicables se verifican antes de subirlas desde
 `main`. Cada revisión tiene su propio binario, archivo fuente y checksum
